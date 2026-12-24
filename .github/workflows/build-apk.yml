@@ -1,0 +1,71 @@
+name: build-apk
+
+# بناء APK للفلاتر (ريبو الكود الخاص) من ريبو الإصدارات العام.
+# الكود مش بيتنسخ هنا: الوركفلو بيسحبه بالتوكن وقت التشغيل، والـAPK بيتنزّل
+# كـartifact لمدة يوم واحد. التوقيع الحقيقي بيحصل عند المستخدم — مفيش أي مفتاح
+# أو كلمة سر في الريبو ده. مفيش نشر ومفيش لمس لـrelease-notes.txt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'الفرع أو الكوميت في rakkez-makani-v2'
+        required: true
+        default: 'main'
+      version:
+        description: 'رقم النسخة (versionName+versionCode)'
+        required: true
+        default: '0.5.77+97'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: نزّل الكود من الريبو الخاص
+        uses: actions/checkout@v4
+        with:
+          repository: ma3touq/rakkez-makani-v2
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.CODE_TOKEN }}
+          fetch-depth: 1
+
+      - name: جهّز جافا 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: جهّز فلاتر
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+
+      - name: حط رقم النسخة
+        run: |
+          sed -i "s/^version: .*/version: ${{ inputs.version }}/" pubspec.yaml
+          grep -n '^version' pubspec.yaml
+
+      - name: مفتاح مؤقت للتوقيع (البصمة الحقيقية بتتحط عند المستخدم)
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/tmp.jks" \
+            -storepass tmppass -keypass tmppass -alias tmp \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=temp"
+          printf 'storeFile=%s\nstorePassword=tmppass\nkeyAlias=tmp\nkeyPassword=tmppass\n' \
+            "$RUNNER_TEMP/tmp.jks" > android/key.properties
+
+      - name: نزّل المكتبات
+        run: flutter pub get
+
+      - name: ابنِ APK release
+        run: flutter build apk --release
+
+      - name: ارفع الـAPK كـartifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 1
