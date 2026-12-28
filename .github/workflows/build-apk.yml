@@ -2,8 +2,10 @@ name: build-apk
 
 # بناء APK للفلاتر (ريبو الكود الخاص) من ريبو الإصدارات العام.
 # الكود مش بيتنسخ هنا: الوركفلو بيسحبه بالتوكن وقت التشغيل، والـAPK بيتنزّل
-# كـartifact لمدة يوم واحد. التوقيع الحقيقي بيحصل عند المستخدم — مفيش أي مفتاح
-# أو كلمة سر في الريبو ده. مفيش نشر ومفيش لمس لـrelease-notes.txt.
+# كـartifact لمدة يوم واحد. مفيش نشر ومفيش لمس لـrelease-notes.txt.
+# (٢٨ ديسمبر) التوقيع بقى بمفتاح ركز مكاني الحقيقي من secrets الريبو ده —
+# نفس مفتاح النسخ اللي على موبايل أحمد (SHA-256 A1474120…F0A2C8)، وخطوة
+# تحقق بتفشل البناء لو التوقيع طلع بمفتاح تاني.
 
 on:
   workflow_dispatch:
@@ -15,10 +17,13 @@ on:
       version:
         description: 'رقم النسخة (versionName+versionCode)'
         required: true
-        default: '0.5.77+97'
+        default: '0.5.80+100'
 
 permissions:
   contents: read
+
+env:
+  APK_PATH: build/app/outputs/flutter-apk/app-release.apk
 
 jobs:
   build:
@@ -38,7 +43,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: جهّز فلاتر
+      - name: جهّز فلاتر (نسخة ثابتة)
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.4'
@@ -49,19 +54,84 @@ jobs:
           sed -i "s/^version: .*/version: ${{ inputs.version }}/" pubspec.yaml
           grep -n '^version' pubspec.yaml
 
-      - name: مفتاح مؤقت للتوقيع (البصمة الحقيقية بتتحط عند المستخدم)
+      - name: جهّز مفتاح التوقيع
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          keytool -genkeypair -keystore "$RUNNER_TEMP/tmp.jks" \
-            -storepass tmppass -keypass tmppass -alias tmp \
-            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=temp"
-          printf 'storeFile=%s\nstorePassword=tmppass\nkeyAlias=tmp\nkeyPassword=tmppass\n' \
-            "$RUNNER_TEMP/tmp.jks" > android/key.properties
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::السر ${name} مش موجود — مش ممكن نوقّع الـAPK."
+              exit 1
+            fi
+          done
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/rakeez-release.jks
+          test -s android/app/rakeez-release.jks
+          python3 - <<'PYPROPS'
+          import os
+          from pathlib import Path
+
+          def escape(value):
+              out = []
+              for char in value:
+                  code = ord(char)
+                  if char in "\\\t\n\r\f :=#!":
+                      out.append({"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\f": "\\f"}.get(char, "\\" + char))
+                  elif code < 0x20 or code > 0x7e:
+                      if code <= 0xffff:
+                          out.append(f"\\u{code:04x}")
+                      else:
+                          code -= 0x10000
+                          out.extend((f"\\u{0xd800 + (code >> 10):04x}", f"\\u{0xdc00 + (code & 0x3ff):04x}"))
+                  else:
+                      out.append(char)
+              return "".join(out)
+
+          props = {
+              "storePassword": os.environ["KEYSTORE_PASSWORD"],
+              "keyPassword": os.environ["KEY_PASSWORD"],
+              "keyAlias": os.environ["KEY_ALIAS"],
+              "storeFile": "rakeez-release.jks",
+          }
+          Path("android/key.properties").write_text(
+              "".join(f"{key}={escape(value)}\n" for key, value in props.items()),
+              encoding="ascii",
+          )
+          PYPROPS
+          chmod 600 android/key.properties
+          echo "مفتاح التوقيع اتجهّز"
 
       - name: نزّل المكتبات
         run: flutter pub get
 
       - name: ابنِ APK release
         run: flutter build apk --release
+
+      - name: اتحقق من التوقيع
+        shell: bash
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -1)
+          test -n "$APKSIGNER"
+          CERT_INFO=$("$APKSIGNER" verify --print-certs "${APK_PATH}")
+          printf '%s\n' "$CERT_INFO"
+          grep -Eq 'certificate SHA-256 digest: [[:xdigit:]]{64}' <<<"$CERT_INFO"
+          if grep -Fq 'CN=Android Debug' <<<"$CERT_INFO"; then
+            echo "::error::الـAPK متوقّع بمفتاح debug — مش هينفع."
+            exit 1
+          fi
+          EXPECTED_CERT="A147412043C1810CD2592CCC7B9EFB8D28687463C763583CC4ACC4792DF0A2C8"
+          GOT_CERT=$(grep -oiE 'certificate SHA-256 digest: [0-9a-f]{64}' <<<"$CERT_INFO" | head -1 | awk '{print toupper($NF)}')
+          echo "بصمة التوقيع: ${GOT_CERT}"
+          if [ "${GOT_CERT}" != "${EXPECTED_CERT}" ]; then
+            echo "::error::بصمة المفتاح مختلفة عن مفتاح ركز مكاني الحقيقي (المتوقع ${EXPECTED_CERT} — طلع ${GOT_CERT})."
+            exit 1
+          fi
 
       - name: ارفع الـAPK كـartifact
         uses: actions/upload-artifact@v4
